@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.13", "3.15"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      UV_MANAGED_PYTHON: "1"    # uv's own Python has a new enough OpenSSL for the demo signer
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --no-project python -m unittest -v
+      - run: uv run --no-project python leafprobe.py demo.adapter:Demo
