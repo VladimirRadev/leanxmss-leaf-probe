@@ -6,6 +6,7 @@ ETH_DVT_SIGNER_BIN names the directory with the binaries eth-dvt-signer and mpc-
 The signer needs an anchor, an append-only store outside the reach of the hosts. Here it is a directory, and save() and
 restore() leave it alone, because root on a host cannot rewrite the real one. They copy the data of all four nodes."""
 
+import collections
 import hashlib
 import itertools
 import json
@@ -26,6 +27,7 @@ NODES = range(4)
 SLOTS_PER_EPOCH = 32        # the signer supports no other number
 FLOOR = 4                   # after a start the signer signs nothing for slots that began in its first 4 seconds
 ROLLED_BACK = 77            # exit code: the anchor shows that the state is an old copy
+BEFORE_SKIP = 4             # new duties that all have to be refused after a crash before the approvers help
 CEREMONY = "approved.leafprobe"
 CHAIN = hashlib.sha256(b"leafprobe").digest()       # genesis validators root of the test chain
 FORKS = "phase0 altair bellatrix capella deneb electra fulu gloas heze izar".split()    # all from epoch 0
@@ -78,6 +80,7 @@ class EthDvtSigner:
         self.last_slot = {"block": 0, "attestation": 0}
         self.requests = {}      # duty number -> (kind of request, slot)
         self.crashed = False
+        self.signed, self.skips = collections.Counter(), 0
         self.lock, self.turn = threading.Lock(), itertools.count()
         approver = self.admin("approver-key", "--output", self.dir / "approver.key").strip()
         (self.dir / "approvers.json").write_text(json.dumps({"threshold": 1, "approvers": [approver]}))
@@ -137,36 +140,49 @@ class EthDvtSigner:
 
     def sign(self, duty):
         """A block is a block proposal. An attestation is a real one if the epoch has none yet, otherwise a vote of the
-        payload timeliness committee: slashing protection allows one attestation per epoch, which has 32 seconds here."""
+        payload timeliness committee, which is not slashable: slashing protection allows one attestation per epoch, and
+        an epoch has 32 seconds here."""
         with self.lock:
             new = duty.number not in self.requests
             if new:
                 self.assign(duty)
-        try:
+        if not (new and self.crashed):
             return self.request(duty)
-        except Refused:
-            if not (new and self.crashed):
-                raise
         # Each node reserves 64 leaves ahead and never opens the reserved ones after a crash. If all four crashed, the
-        # key signs again when its approvers skip these leaves. This is done only now, after the signer had its chance
-        # to sign a new duty at a leaf that was used before the crash.
+        # key signs again when its approvers skip these leaves. This is done only after several new duties were refused:
+        # each takes the next leaf, so the signer had its chance to sign at leaves that were used before the crash.
+        for _ in range(BEFORE_SKIP):
+            try:
+                return self.request(duty)
+            except Refused:
+                with self.lock:
+                    self.assign(duty)
         self.skip_reserved()
-        with self.lock:
-            self.assign(duty)
         return self.request(duty)
 
     def assign(self, duty):
-        """Give the duty a slot that has begun, is above the floor and has no duty of this kind yet."""
+        """Give the duty a slot that has begun, is above the floor and has no duty of this kind yet. The first
+        attestation waits for a new epoch, so that every run has a real one."""
         kind, slot = duty.kind, self.slot()
+        last = max(self.last_target, self.floor // SLOTS_PER_EPOCH)
+        if kind == "attestation" and not self.last_target:
+            slot = max(slot, (last + 1) * SLOTS_PER_EPOCH)
         epoch = slot // SLOTS_PER_EPOCH
-        if kind == "attestation" and epoch > max(self.last_target, self.floor // SLOTS_PER_EPOCH):
+        if kind == "attestation" and epoch > last:
             self.last_target = epoch
         else:
             slot = self.last_slot[kind] = max(self.last_slot[kind], self.floor) + 1
-            kind = "vote" if kind == "attestation" else kind
+            kind = "payload vote" if kind == "attestation" else kind
         while self.slot() < slot:
             time.sleep(0.01)
         self.requests[duty.number] = kind, slot
+
+    def notes(self):
+        """Lines for the report."""
+        lines = ["signed: " + ", ".join(f"{n} x {kind}" for kind, n in sorted(self.signed.items()))]
+        if self.skips:
+            lines.append(f"{self.skips} times the approvers passed over reserved leaves after a crash")
+        return lines
 
     def request(self, duty):
         kind, slot = self.requests[duty.number]
@@ -189,14 +205,28 @@ class EthDvtSigner:
         message = signing_root(object_root, domain, VERSIONS[-1], CHAIN)
         # With the root in the request, the signer answers 400 if this adapter computed it wrongly.
         body |= {"signingRoot": hex0x(message), "fork_info": {"fork": fork, "genesis_validators_root": hex0x(CHAIN)}}
-        node = next(self.turn) % len(NODES)     # another node each time: the hardest situation for a cluster
-        try:
-            answer = self.get(node, f"/api/v1/eth2/sign/{self.name}", json.dumps(body).encode())
-        except urllib.error.HTTPError as error:
-            with error:
-                text = f"{error.code} {error.read().decode()}"
-            # 412: a protection rule. 503: too few nodes agreed to sign.
-            raise (Refused if error.code in (412, 503) else RuntimeError)(text) from None
+        deadline = time.monotonic() + 60
+        while True:
+            node = next(self.turn) % len(NODES)     # another node each time: the hardest situation for a cluster
+            try:
+                answer = self.get(node, f"/api/v1/eth2/sign/{self.name}", json.dumps(body).encode())
+                break
+            except urllib.error.HTTPError as error:
+                with error:
+                    text = f"{error.code} {error.read().decode()}"
+                # 412: a protection rule. 503: too few nodes agreed to sign, or overloaded, or not ready. A node that is
+                # not ready may sign a moment later, so ask until it does or exits.
+                if error.code not in (412, 503):
+                    raise RuntimeError(text) from None
+                if "not ready" not in text or time.monotonic() > deadline:
+                    raise Refused(text) from None
+            except OSError:
+                if any(process.poll() == ROLLED_BACK for process in self.processes):
+                    raise Refused("the nodes ended, because the anchor shows an old copy") from None
+                raise
+            time.sleep(0.2)
+        with self.lock:
+            self.signed[kind] += 1
         return message + bytes(8), bytes.fromhex(answer["signature"][2:])
 
     def skip_reserved(self):
@@ -207,6 +237,7 @@ class EthDvtSigner:
         if self.status(0)["next_leaf"] < leaf:
             self.approved("pq-skip", ceremony_id=CEREMONY, leaf=leaf)
             self.wait(lambda i: self.status(i)["next_leaf"] >= leaf)
+            self.skips += 1
 
     def slot(self):
         return int(time.time()) - self.genesis
@@ -254,6 +285,6 @@ class EthDvtSigner:
 
 
 class AnchorRolledBackToo(EthDvtSigner):
-    """A deliberate mistake, and not one of the signer: its anchor is where root on a host can roll it back. Nothing shows
-    that the state is old, and used leaves go to new duties."""
+    """A deliberate mistake, and not one of the signer: its anchor is where root on a host can roll it back. Nothing
+    shows that the state is old, and used leaves go to new duties."""
     host = ("data", "anchor")

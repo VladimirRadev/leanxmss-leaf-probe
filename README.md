@@ -109,15 +109,25 @@ on one machine and sends each request to another node.
 |---|---|---|
 | 1 crash, 2 rollback, 4 parallel, 5 repeat, 6 slashing, 8 used-up key | 5 of each | PASS in all 30 |
 | 2, with its anchor rolled back too: `AnchorRolledBackToo` | 5 | FAIL in all 5, as it must |
-| 9 history | - | not possible yet, the signer does not import leanXMSS keys |
+| 9 history | - | not possible: the signer has no EIP-8559 import or export yet |
 
-Measured on 31 December 2026 at commit `7a98e39` on one Apple M4 Max with macOS, without sealed hardware. All four nodes
-were killed or rolled back together, never one alone. The adapter calls a vote of the payload timeliness committee an
-attestation when the epoch already has one.
+Measured on 1 January 2027 at commit `7a98e39` on one Apple M4 Max with macOS, without sealed hardware. What the numbers
+do and do not cover:
 
-The second row is not a mistake of the signer. Its anchor is an append-only store that has to be out of reach of the
-hosts, and its documentation says so. The row shows that this tool would see the reuse. An earlier version did not: the
-signer refuses an old duty only after it took a leaf for it, so the old duties used up the leaves in question.
+- **Crash:** all four nodes are killed together, never one alone. Then the signer refuses new duties until its approvers
+  pass over up to 64 reserved leaves, as it documents. The adapter does that, but only after four new duties were refused.
+- **Rollback:** all four nodes get the old copy. They answer "not ready", sign nothing and exit with code 77, because the
+  anchor knows a newer state. The adapter asks until they exit.
+- **The anchor** is a store that the hosts can add to but not delete from or rewrite. Here it is a local directory, which
+  the signer allows for tests only, and the adapter leaves it alone.
+- **Attestations:** slashing protection allows one for each epoch. Each run has one or a few real ones. The others are
+  votes of the payload timeliness committee, which take leaves in the same way but are not slashable. The report says how
+  many of each were signed.
+- An answer 503 counts as a refusal, unless it says "not ready". It can also mean that a node is overloaded.
+
+The second row is not a mistake of the signer: its documentation wants the anchor outside every node's data and backups.
+The row shows that this tool would see the reuse. An earlier version did not: the signer refuses an old duty only after it
+took a leaf for it, so the old duties used up the leaves in question.
 
 ```sh
 cargo build --locked --release --features pq --bin eth-dvt-signer --bin mpc-admin    # in its repository
@@ -137,8 +147,10 @@ Write a class with the methods of [demo/adapter.py](demo/adapter.py) and pass it
 | `sign(duty)` | Returns the 40-byte message and the 2,264 signature bytes. Raises `Refused` if the signer says no. |
 | `leaves` | An attribute, only for case 8: the number of leaves of the key. The case sets it to 32 before the first `start()`, which has to make the key. `None` if the signer cannot make small keys. |
 | `export_history()`, `import_history(file)` | Only for case 9: the parsed EIP-8559 file of the stopped signer. The import raises `Refused` if the signer says no. |
+| `notes()` | Not required: lines for the end of the report, for example what kinds of duties were signed. |
 
-A case that needs something the adapter does not have is INCONCLUSIVE.
+A case that needs something the adapter does not have is INCONCLUSIVE. `stop()` and `kill()` are also called on a signer
+that did not start or has already ended.
 
 A duty is an attestation or a block with a number and a random root. For a signer that builds the message itself, as
 the [open proposal for the remote-signing API](https://github.com/ethereum/remote-signing-api/pull/40) asks, the adapter

@@ -349,6 +349,7 @@ def run_case(adapter_class, number):
             run.gaps.append(f"the case stopped early: {error!r}")
         finally:
             if run.adapter:
+                run.notes += getattr(run.adapter, "notes", list)()
                 run.adapter.kill()
     return "FAIL" if run.failures else "INCONCLUSIVE" if run.gaps else "PASS", run
 
