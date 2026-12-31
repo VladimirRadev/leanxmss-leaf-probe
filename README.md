@@ -7,7 +7,7 @@ A leanXMSS key is made of one-time keys, called leaves, and a leaf must never gi
 that this has to hold "even across restarts, crashes, concurrent signing requests, and migrations between clients".
 This tool causes such situations and judges only the signatures that come out of the signer.
 
-**Status: prototype.** Four of ten planned cases, tried on the demonstration signer in this repository and on no other
+**Status: prototype.** Seven of ten planned cases, tried on the demonstration signer in this repository and on no other
 signer yet. Not audited. leanXMSS itself is under audit and may change.
 
 ## Run it
@@ -59,16 +59,16 @@ whose leaf depends on the duty.
 | 3 | Moves the host clock back and forward | planned |
 | 4 | Sends requests at the same time for one key: one duty twice, two messages for one duty, other duties | done |
 | 5 | Asks for the same message again, also after a stop and after a crash | done |
-| 6 | Asks for two messages for one duty, as a slashing check | planned |
+| 6 | Asks for a second message for a signed duty: at once, after a stop and after a crash. It must be refused, because it is slashable even at a leaf of its own | done |
 | 7 | Uses the leaf of the proof of possession a second time | planned |
-| 8 | Uses up all leaves of a small key | planned |
-| 9 | Imports and exports [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) history files | planned |
+| 8 | Uses up a key of 32 leaves. The signer must refuse then, also after a stop and after a crash | done |
+| 9 | Imports an [EIP-8559](https://eips.ethereum.org/EIPS/eip-8559) history with single used leaves ahead of the signer, then an older one, then one of another chain. No used leaf and no used duty may be signed, the other chain must be refused, and the export must list every used leaf | done |
 | 10 | Runs two instances on copies of one key | planned |
 
 ## The demonstration signer and its planted mistakes
 
 `demo/signer.py` is a small HTTP signer with real leanXMSS signatures from a small key (256 leaves). It can be started
-with one of six known mistakes. The tests check that each one is found and that the correct signer passes.
+with one of eleven known mistakes. The tests check that each one is found and that the correct signer passes.
 
 | Mistake | Found by |
 |---|---|
@@ -78,6 +78,11 @@ with one of six known mistakes. The tests check that each one is found and that 
 | `no-lock`: two requests pass the check before either is recorded | case 4 |
 | `fresh-randomness`: a repeated message is signed again with a new randomizer | case 5 |
 | `damaged-output`: a wrong signature is released without a check | case 5 |
+| `no-duty-check`: a second message for a duty is signed | case 6 |
+| `wrap-around`: after the last leaf the signer goes on at the first one | case 8 |
+| `import-replaces`: an older history takes back what a newer one brought | case 9 |
+| `import-leaves-only`: the blocks and attestations of a history are not read | case 9 |
+| `import-any-chain`: the chain of a history is not compared | case 9 |
 
 Measured on 28 December 2026 on one Apple M4 Max with macOS: each mistake was found by its case in 40 of 40 runs, and the
 correct signer passed each of the four cases in 40 of 40 runs. Half of the runs used the counter and half the leaves
@@ -105,7 +110,7 @@ puts that root into the request and computes the message that had to be signed.
 ## What it does not show
 
 - It finds cases of reuse. A PASS is not a proof that a leaf can never be reused.
-- It does not look for slashable signatures. Two messages for one duty at two different leaves pass until case 6 exists.
+- Slashing: only case 6 judges it, and only two messages for one duty. Surround votes are not tested.
 - It kills the process, not the machine: data that was written but not yet safe from a power cut is not tested.
 - It does not test the hardware: extraction of a key, side channels, or a rollback inside the secure element.
 - It cannot check that `restore` of an adapter really puts the old state back. An adapter that forgets a file can hide a

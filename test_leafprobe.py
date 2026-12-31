@@ -44,10 +44,10 @@ class DemoSigner(unittest.TestCase):
 
 class InProcess:
     """An adapter without a process: it signs at the leaves that the test chose, and refuses when there are none."""
-    leaves = ()
+    plan, leaves = (), None
 
     def __init__(self, workdir=None):
-        self.left, self.running = list(self.leaves), False
+        self.left, self.running = list(self.plan), False
         self.public_key, self.key = xmss.keygen_range(os.urandom(32), 0, 7)
 
     def start(self):
@@ -94,15 +94,15 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(verdict, "INCONCLUSIVE")
         self.assertIn("still answers", run.gaps[0])
 
-    def failures(self, leaves, same_duty):
+    def failures(self, plan, same_duty):
         run = leafprobe.Run()
-        run.adapter = type("Chosen", (InProcess,), {"leaves": leaves})()
+        run.adapter = type("Chosen", (InProcess,), {"plan": plan})()
         run.public_key = run.adapter.start()
         duty = run.duty()
-        for _ in leaves:
+        for _ in plan:
             run.ask(duty)
             duty = duty if same_duty else run.duty()
-        self.assertEqual(run.signed, len(leaves))
+        self.assertEqual(run.signed, len(plan))
         return run.failures
 
     def test_leaf_rule(self):
@@ -121,6 +121,7 @@ class Signature(unittest.TestCase):
         for size in (0, 1, 135, 136, 137, 1642):
             data = os.urandom(size)
             self.assertEqual(signer.keccak256(data), xmss.sponge(data, 0x01, 32))
+            self.assertEqual(hashlib.new("keccak-256", data).digest(), xmss.sponge(data, 0x01, 32))
             self.assertEqual(xmss.shake256(data, 1600), xmss.sponge(data, 0x1F, 1600))
 
     def test_fast_signing_equals_the_reference(self):
