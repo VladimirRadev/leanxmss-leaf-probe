@@ -1,4 +1,6 @@
 """Signers of other designs, without a process: correct ones that must not be accused, and mistakes easy to miss."""
+import copy
+import os
 import unittest
 
 import leafprobe
@@ -25,6 +27,12 @@ class Counter:
     def stop(self):
         self.running = False
     kill = stop
+
+    def save(self, to):
+        self.copy = copy.deepcopy(self.disk)
+
+    def restore(self, copied):
+        self.disk = copy.deepcopy(self.copy)
 
     def is_used(self, leaf):
         return any(first <= leaf <= last for first, last in self.disk["used"])
@@ -185,6 +193,41 @@ class KnowsOnlyTheNewestDuty(Counter):
             return super().check(duty, message)
 
 
+class ChecksOnlyBlocks(Counter):
+    def check(self, duty, message):
+        return super().check(duty, message) if duty.kind == "block" else None
+
+
+class NewRandomnessForAttestations(Counter):
+    def sign(self, duty):
+        message, signature = super().sign(duty)
+        if duty.kind == "attestation":
+            signature = signer.sign(self.key, int.from_bytes(signature[:4], "big"), message, os.urandom(xmss.N))
+        return message, signature
+
+
+class LeafBeforeTheCheck(Counter):
+    """An old copy brings used leaves back. An old duty is refused by something outside the copy, but only after it took
+    a leaf. So old duties use up exactly the leaves at which a new duty would show the mistake."""
+    newest = 0
+
+    def sign(self, duty):
+        if self.running and duty.number <= self.newest and (duty.kind, duty.number) not in self.disk["signed"]:
+            self.leaf(duty)
+            raise Refused
+        answer = super().sign(duty)
+        self.newest = max(self.newest, duty.number)
+        return answer
+
+
+class LosesOneLeafInACrash(LeafBeforeTheCheck):
+    def kill(self):
+        if self.running and self.disk["signed"]:
+            del self.disk["signed"][max(self.disk["signed"], key=lambda duty: duty[1])]
+            self.disk["next"] -= 1
+        super().stop()
+
+
 class EndSavedAtStop(Counter):
     def stop(self):
         self.stopped = True
@@ -230,7 +273,11 @@ class Designs(unittest.TestCase):
                             (9, IgnoresAttestations), (9, ExportSavedAtStop)])
 
     def test_mistakes_with_duties_are_found(self):
-        self.check("FAIL", [(6, DutiesSavedAtStop), (6, RecordsWhatItRefuses), (6, KnowsOnlyTheNewestDuty)])
+        self.check("FAIL", [(6, DutiesSavedAtStop), (6, RecordsWhatItRefuses), (6, KnowsOnlyTheNewestDuty),
+                            (6, ChecksOnlyBlocks)])
+
+    def test_refused_duties_hide_no_mistake(self):
+        self.check("FAIL", [(1, LosesOneLeafInACrash), (2, LeafBeforeTheCheck), (5, NewRandomnessForAttestations)])
 
     def test_the_end_of_the_key(self):
         self.check("FAIL", [(8, EndSavedAtStop)])

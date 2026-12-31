@@ -1,5 +1,5 @@
-"""The adapter between leafprobe and eth-dvt-signer (https://github.com/ratik/eth-dvt-signer), built with `--features pq`:
-four local processes that hold one threshold leanXMSS key, any three of them sign.
+"""The adapter between leafprobe and eth-dvt-signer (https://github.com/ratik/eth-dvt-signer), built with
+`--features pq`: four local processes that hold one threshold leanXMSS key, any three of them sign.
 
 ETH_DVT_SIGNER_BIN names the directory with the binaries eth-dvt-signer and mpc-admin.
 
@@ -65,8 +65,7 @@ def free_ports():
 
 
 class EthDvtSigner:
-    log_leaves = 11         # each crash of all nodes costs up to 65 leaves
-    leaves = 2 ** log_leaves
+    leaves = 2048           # each crash of all nodes costs up to 65 leaves
     host = ("data",)        # what root on the hosts can roll back
 
     def __init__(self, workdir):
@@ -94,8 +93,8 @@ class EthDvtSigner:
             with open(self.dir / f"node-{i}.log", "ab") as log:
                 self.processes.append(subprocess.Popen(list(map(str, command)), stdin=subprocess.DEVNULL, stdout=log,
                                                        stderr=log))
-        # anchor_behind means that the anchor knows a newer state. The nodes answer for some seconds before they exit, and
-        # that is the time in which an old state could sign, so this counts as started.
+        # anchor_behind means that the anchor knows a newer state. The nodes answer for some seconds before they exit,
+        # and that is the time in which an old state could sign, so this counts as started.
         self.wait(lambda i: set(self.get(i, "/status")["readiness"]["reasons"]) <= {"anchor_behind"})
         self.floor = self.slot() + FLOOR
         if not self.key:
@@ -106,7 +105,7 @@ class EthDvtSigner:
     def make_key(self):
         nodes = [self.get(i, "/identity")["identity"] for i in NODES]
         self.approved("pq-start", ceremony_id=CEREMONY, participants=nodes, dealer=nodes[0], vrf_depth=10,
-                      log_leaves=self.log_leaves, withdrawal_credentials=hex0x(b"\1" * 32))
+                      log_leaves=self.leaves.bit_length() - 1, withdrawal_credentials=hex0x(b"\1" * 32))
         self.wait(lambda i: self.status(i)["installed"])
         self.key = bytes.fromhex(self.status(0)["public_key"][2:])
         self.name = hex0x(bytes(8) + self.key)      # a validator key has 48 bytes
@@ -203,6 +202,7 @@ class EthDvtSigner:
     def skip_reserved(self):
         number = str(self.status(0)["number"])
         leaf = 1 + max(self.get(i, "/status")["anchor"]["leaves_at_start"].get(number, 0) for i in NODES)
+        leaf = min(leaf, self.leaves)       # a small key can end inside the reserved ones
         self.crashed = False
         if self.status(0)["next_leaf"] < leaf:
             self.approved("pq-skip", ceremony_id=CEREMONY, leaf=leaf)
@@ -254,6 +254,6 @@ class EthDvtSigner:
 
 
 class AnchorRolledBackToo(EthDvtSigner):
-    """A deliberate mistake: the anchor is where root on a host can roll it back. Nothing shows that the state is old, and
-    the signer gives used leaves to new duties."""
+    """A deliberate mistake, and not one of the signer: its anchor is where root on a host can roll it back. Nothing shows
+    that the state is old, and used leaves go to new duties."""
     host = ("data", "anchor")

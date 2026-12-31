@@ -43,7 +43,7 @@ class Demo:
         return bytes.fromhex(public_key)
 
     def stop(self):
-        """An orderly stop."""
+        """An orderly stop. Also called on a signer that did not start."""
         self.end(subprocess.Popen.terminate)
 
     def kill(self):

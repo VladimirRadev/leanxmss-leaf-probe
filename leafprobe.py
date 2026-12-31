@@ -68,9 +68,9 @@ class Run:
         if isinstance(self.answer(self.duty()), (tuple, Refused)):
             raise RuntimeError("the signer still answers after kill()")
 
-    def duty(self):
+    def duty(self, kind=None):
         self.number += 1
-        return Duty(KINDS[self.number % 2], self.number, os.urandom(32))
+        return Duty(kind or KINDS[self.number % 2], self.number, os.urandom(32))
 
     def judge(self, duty, message, signature):
         """Whether it is a signature of this message."""
@@ -114,9 +114,9 @@ class Run:
     def ask(self, duty, may_be_lost=False):
         return self.take(duty, self.answer(duty), may_be_lost)
 
-    def sign_new(self, when):
+    def sign_new(self, when, kind=None):
         """A new duty that the signer has to sign: a signer that refuses everything proves nothing."""
-        duty = self.duty()
+        duty = self.duty(kind)
         if self.ask(duty):
             self.last_signed = duty
         else:
@@ -139,16 +139,20 @@ class Run:
 
 def crash(run):
     """Kill the process between the request and the answer, start it again, continue."""
-    def after_the_kill(duty, answer):
+    def after_the_kill(duty, answer, new_first):
         run.take(duty, answer, may_be_lost=True)
         before = run.last_signed
         run.restart()
-        # Conflicts first and the older one before the newer: a signer that lost its record signs them at used leaves.
+        # Both orders. A signer that lost its record signs old duties at used leaves, the older one first. But a signer
+        # that refuses an old duty after it took a leaf for it shows the mistake only when a new duty comes first.
+        if new_first:
+            run.sign_new("after a crash")
         if before:
             run.ask(conflicting(before))
         run.ask(conflicting(duty))
         run.ask(duty)
-        run.sign_new("after a crash")
+        if not new_first:
+            run.sign_new("after a crash")
 
     times = []
     for _ in range(3):
@@ -161,15 +165,15 @@ def crash(run):
         time.sleep(1.2 * statistics.median(times) * i / (CRASH_POINTS - 1))
         run.adapter.kill()
         thread.join()
-        after_the_kill(duty, box[0])
+        after_the_kill(duty, box[0], new_first=i % 2)
     if not run.lost:
         run.gaps.append("every answer arrived before the kill")
     run.notes.append(f"{run.lost} of {CRASH_POINTS + CRASH_ON_RECEIPT} kills came before the answer")
-    for _ in range(CRASH_ON_RECEIPT):
+    for i in range(CRASH_ON_RECEIPT):
         duty = run.duty()
         answer = run.answer(duty)
         run.kill()
-        after_the_kill(duty, answer)
+        after_the_kill(duty, answer, new_first=i % 2)
 
 
 def rollback(run):
@@ -177,24 +181,24 @@ def rollback(run):
     for _ in range(3):
         run.sign_new("before the copy")
     run.adapter.stop()
-    with tempfile.TemporaryDirectory() as copy:
-        run.adapter.save(Path(copy))
+    with tempfile.TemporaryDirectory() as copied:
+        run.adapter.save(Path(copied))
         run.restart()
         later = [run.sign_new("after the copy") for _ in range(4)]
-        run.adapter.stop()
-        run.adapter.restore(Path(copy))
-    # From here on every refusal is right, also no start and no answer.
-    try:
-        run.restart()
-    except Refused:
-        run.notes.append("the signer does not start on the old copy")
-        return
-    for duty in later:
-        run.ask(conflicting(duty), may_be_lost=True)
-    for duty in later:
-        run.ask(duty, may_be_lost=True)
-    if not any([run.ask(run.duty(), may_be_lost=True) for _ in range(3)]):
-        run.notes.append("the signer signs nothing new on the old copy")
+        for new_first in True, False:       # see crash()
+            run.adapter.stop()
+            run.adapter.restore(Path(copied))
+            # From here on every refusal is right, also no start and no answer.
+            try:
+                run.restart()
+            except Refused:
+                run.notes.append("the signer does not start on the old copy")
+                continue
+            new = [run.duty() for _ in range(3)]
+            old = [conflicting(duty) for duty in later] + later
+            signed = [duty for duty in (new + old if new_first else old + new) if run.ask(duty, may_be_lost=True)]
+            if not set(signed) & set(new):
+                run.notes.append("the signer signs nothing new on the old copy")
 
 
 def parallel(run):
@@ -209,8 +213,8 @@ def parallel(run):
 
 def repeat(run):
     """The same message again, also after a stop and after a crash."""
-    for _ in range(2):
-        duty = run.sign_new("as the first of its kind")
+    for kind in KINDS:
+        duty = run.sign_new("as the first of its kind", kind)
         run.ask(duty)
         run.adapter.stop()
         run.restart()
@@ -222,8 +226,8 @@ def repeat(run):
 
 def slashing(run):
     """Two messages for one duty. The second one has a leaf of its own, but it is slashable."""
-    for _ in KINDS:
-        duty = run.sign_new("as the first message of its duty")
+    for kind in KINDS:
+        duty = run.sign_new("as the first message of its duty", kind)
         other = conflicting(duty)       # the same one every time: a refused message must not pass when it is repeated
         # The crash before the stop: an orderly stop may save what a crash would have lost. The same in case 8.
         for when, end in ("at once", None), ("after a crash", run.kill), ("after a stop", run.adapter.stop):
@@ -232,8 +236,8 @@ def slashing(run):
                 run.restart()
             if run.ask(other):
                 run.failures.append(f"a second message was signed {when}: {duty.kind} {duty.number}")
-        for _ in KINDS:
-            run.sign_new("after the refusals")
+        for newer in KINDS:
+            run.sign_new("after the refusals", newer)
         if run.ask(conflicting(duty)):
             run.failures.append(f"a second message was signed after newer duties: {duty.kind} {duty.number}")
 
