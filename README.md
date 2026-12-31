@@ -8,8 +8,8 @@ that this has to hold "even across restarts, crashes, concurrent signing request
 This tool causes such situations and judges what comes out of the signer: its signatures, and in case 9 also the
 signing histories that it imports and exports.
 
-**Status: prototype.** Seven of ten planned cases, tried on the demonstration signer in this repository and on no other
-signer yet. Not audited. leanXMSS itself is under audit and may change.
+**Status: prototype.** Seven of ten planned cases, tried on the demonstration signer in this repository and on one real
+signer, [eth-dvt-signer](#a-real-signer-eth-dvt-signer). Not audited. leanXMSS itself is under audit and may change.
 
 ## Run it
 
@@ -25,9 +25,9 @@ python3 -m unittest                                                 # about a mi
 The correct demonstration signer gives:
 
 ```text
-case 1 crash     PASS          40 signatures at 31 leaves, 9 identical repeats, 28 refusals
-    5 of 14 kills came before the answer
-case 2 rollback  PASS          10 signatures at 10 leaves, 0 identical repeats, 8 refusals
+case 1 crash     PASS          38 signatures at 31 leaves, 7 identical repeats, 28 refusals
+    7 of 14 kills came before the answer
+case 2 rollback  PASS          13 signatures at 13 leaves, 0 identical repeats, 16 refusals
 case 4 parallel  PASS          13 signatures at 9 leaves, 4 identical repeats, 11 refusals
 case 5 repeat    PASS          8 signatures at 2 leaves, 6 identical repeats, 0 refusals
 case 6 slashing  PASS          6 signatures at 6 leaves, 0 identical repeats, 8 refusals
@@ -59,8 +59,8 @@ whose leaf depends on the duty.
 
 | # | What the tool does | State |
 |---|---|---|
-| 1 | Kills the process at ten times between the request and just after the answer, and four times when the answer arrives. Starts it again and continues | done |
-| 2 | Puts back an older copy of all state that the host can reach, then asks again | done |
+| 1 | Kills the process at ten times between the request and just after the answer, and four times when the answer arrives. Starts it again and asks for old and new duties, in both orders | done |
+| 2 | Puts back an older copy of all state that the host can reach, twice, and asks for old and new duties, in both orders | done |
 | 3 | Moves the host clock back and forward | planned |
 | 4 | Sends requests at the same time for one key: one duty twice, two messages for one duty, other duties | done |
 | 5 | Asks for the same message again, also after a stop and after a crash | done |
@@ -94,10 +94,35 @@ correct signer passed each of the seven cases in 20 of 20 runs. Half of the runs
 that depend on the duty. These are mistakes I planted myself, so the numbers say nothing about unknown ones.
 
 `test_designs.py` has signers of other designs: correct ones that must not be accused, for example one that reserves
-leaves in batches, and mistakes that an earlier version of the cases 6, 8 and 9 did not see.
+leaves in batches, and mistakes that an earlier version of the cases did not see.
 
 The demonstration signer keeps its counter in a second directory that the test does not roll back. That directory stands
 for a secure element. It protects nothing: never give this signer a real key.
+
+## A real signer: eth-dvt-signer
+
+[eth-dvt-signer](https://github.com/ratik/eth-dvt-signer) holds one leanXMSS key on four nodes, and any three of them
+sign. Its leanXMSS code is research code behind the feature `pq`. The adapter starts the four nodes as ordinary processes
+on one machine and sends each request to another node.
+
+| Case | Runs | Verdict |
+|---|---|---|
+| 1 crash, 2 rollback, 4 parallel, 5 repeat, 6 slashing, 8 used-up key | 5 of each | PASS in all 30 |
+| 2, with its anchor rolled back too: `AnchorRolledBackToo` | 5 | FAIL in all 5, as it must |
+| 9 history | - | not possible yet, the signer does not import leanXMSS keys |
+
+Measured on 31 December 2026 at commit `7a98e39` on one Apple M4 Max with macOS, without sealed hardware. All four nodes
+were killed or rolled back together, never one alone. The adapter calls a vote of the payload timeliness committee an
+attestation when the epoch already has one.
+
+The second row is not a mistake of the signer. Its anchor is an append-only store that has to be out of reach of the
+hosts, and its documentation says so. The row shows that this tool would see the reuse. An earlier version did not: the
+signer refuses an old duty only after it took a leaf for it, so the old duties used up the leaves in question.
+
+```sh
+cargo build --locked --release --features pq --bin eth-dvt-signer --bin mpc-admin    # in its repository
+ETH_DVT_SIGNER_BIN=/path/to/target/release python3 leafprobe.py adapters.eth_dvt_signer:EthDvtSigner --case 4
+```
 
 ## Test your own signer
 
