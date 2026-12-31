@@ -16,6 +16,9 @@ LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))    # never 
 
 
 class Demo:
+    # Of the key. Case 8 sets it to 32 before the first start(), so make the key there and not in __init__(). None: the
+    # signer cannot make small keys, and case 8 is INCONCLUSIVE.
+    leaves = 256
     layout = os.environ.get("DEMO_LAYOUT", "counter")
     fault = os.environ.get("DEMO_FAULT")
 
@@ -24,11 +27,14 @@ class Demo:
         self.host, self.sealed = workdir / "host", workdir / "sealed"
         self.process = None
 
+    def command(self, *more):
+        fault = ["--fault", self.fault] if self.fault else []
+        return [sys.executable, str(Path(__file__).with_name("signer.py")), str(self.host), str(self.sealed),
+                "--layout", self.layout, "--leaves", str(self.leaves), *fault, *more]
+
     def start(self):
         """Start on the state that is there and return the 40-byte public key. Raise Refused if it will not start."""
-        command = [sys.executable, str(Path(__file__).with_name("signer.py")), str(self.host), str(self.sealed),
-                   "--layout", self.layout] + (["--fault", self.fault] if self.fault else [])
-        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+        self.process = subprocess.Popen(self.command(), stdout=subprocess.PIPE, text=True)
         line = self.process.stdout.readline()
         if not line:
             raise RuntimeError("the demo signer did not start")
@@ -37,11 +43,11 @@ class Demo:
         return bytes.fromhex(public_key)
 
     def stop(self):
-        """An orderly stop."""
+        """An orderly stop. Also called on a signer that did not start."""
         self.end(subprocess.Popen.terminate)
 
     def kill(self):
-        """An immediate end, without a chance to save. Also called at the end of every run."""
+        """An immediate end, without a chance to save. Also called at the end of every run, and on a stopped signer."""
         self.end(subprocess.Popen.kill)
 
     def end(self, how):
@@ -74,3 +80,15 @@ class Demo:
                 if error.code == 412:
                     raise Refused(error.read().decode()) from None
                 raise
+
+    def export_history(self):
+        """The EIP-8559 file of the signer, parsed. The signer is stopped."""
+        return json.loads(subprocess.run(self.command("--export"), check=True, capture_output=True, text=True).stdout)
+
+    def import_history(self, file):
+        """Import such a file. The signer is stopped. Raise Refused if the signer says no. The slots and epochs in it
+        are numbers of duties: an adapter that signs them as other slots and epochs has to change them here too."""
+        done = subprocess.run(self.command("--import"), input=json.dumps(file), capture_output=True, text=True)
+        if done.returncode == 3:
+            raise Refused(done.stderr)
+        done.check_returncode()
