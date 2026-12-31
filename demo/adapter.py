@@ -16,7 +16,9 @@ LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))    # never 
 
 
 class Demo:
-    leaves = 256        # of the key that the first start() makes. Case 8 sets it to 32. None: no small keys, no case 8
+    # Of the key. Case 8 sets it to 32 before the first start(), so make the key there and not in __init__(). None: the
+    # signer cannot make small keys, and case 8 is INCONCLUSIVE.
+    leaves = 256
     layout = os.environ.get("DEMO_LAYOUT", "counter")
     fault = os.environ.get("DEMO_FAULT")
 
@@ -45,7 +47,7 @@ class Demo:
         self.end(subprocess.Popen.terminate)
 
     def kill(self):
-        """An immediate end, without a chance to save. Also called at the end of every run."""
+        """An immediate end, without a chance to save. Also called at the end of every run, and on a stopped signer."""
         self.end(subprocess.Popen.kill)
 
     def end(self, how):

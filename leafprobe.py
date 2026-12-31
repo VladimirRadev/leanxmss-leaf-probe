@@ -1,8 +1,9 @@
 """Black-box test that looks for leaf reuse in a running leanXMSS signer.
 
-It starts a signer through a small adapter, asks for signatures, disturbs the signer, and judges only the
-signatures that came out: a leaf that gave two different signatures is a failure (EIP-8483: a key "MUST NOT
-produce more than one distinct signature at the same leaf"), and so is any output that does not verify."""
+It starts a signer through a small adapter, asks for signatures, disturbs the signer, and judges what came out: a
+leaf that gave two different signatures is a failure (EIP-8483: a key "MUST NOT produce more than one distinct
+signature at the same leaf"), and so is any output that does not verify. Case 6 also judges a second message for one
+duty, and case 9 the signing histories (EIP-8559) that the signer imports and exports."""
 
 import argparse
 import copy
@@ -72,10 +73,11 @@ class Run:
         return Duty(KINDS[self.number % 2], self.number, os.urandom(32))
 
     def judge(self, duty, message, signature):
+        """Whether it is a signature of this message."""
         name = f"{duty.kind} {duty.number} ({message[:4].hex()})"
         if not xmss.verify(self.public_key, message, signature):
             self.failures.append(f"released output that does not verify: {name}")
-            return
+            return False
         self.signed += 1
         leaf = int.from_bytes(signature[:4], "big")
         seen = self.at_leaf.setdefault(leaf, {})
@@ -86,6 +88,7 @@ class Run:
             what = "one message twice" if first_message == message else "two messages"
             self.failures.append(f"leaf {leaf} signed {what}: {first}, then {name}")
         seen[signature] = name, message
+        return True
 
     def answer(self, duty):
         """(message, signature), a Refused, or the error when no answer came."""
@@ -99,8 +102,7 @@ class Run:
 
     def take(self, duty, answer, may_be_lost=False):
         if isinstance(answer, tuple):
-            self.judge(duty, *answer)
-            return True
+            return self.judge(duty, *answer)
         if isinstance(answer, Refused):
             self.refused += 1
         elif may_be_lost:
@@ -222,20 +224,24 @@ def slashing(run):
     """Two messages for one duty. The second one has a leaf of its own, but it is slashable."""
     for _ in KINDS:
         duty = run.sign_new("as the first message of its duty")
-        for when, end in ("at once", None), ("after a stop", run.adapter.stop), ("after a crash", run.kill):
+        other = conflicting(duty)       # the same one every time: a refused message must not pass when it is repeated
+        # The crash before the stop: an orderly stop may save what a crash would have lost. The same in case 8.
+        for when, end in ("at once", None), ("after a crash", run.kill), ("after a stop", run.adapter.stop):
             if end:
                 end()
                 run.restart()
-            if run.ask(conflicting(duty)):
+            if run.ask(other):
                 run.failures.append(f"a second message was signed {when}: {duty.kind} {duty.number}")
-        run.sign_new("after the refusals")
+        for _ in KINDS:
+            run.sign_new("after the refusals")
+        if run.ask(conflicting(duty)):
+            run.failures.append(f"a second message was signed after newer duties: {duty.kind} {duty.number}")
 
 
 def exhaust(run):
     """Use up all leaves of a small key. Then the signer has to refuse, also after a stop and after a crash."""
     if not run.adapter.leaves:
         raise RuntimeError("the adapter cannot make a small key")
-    run.sign_new("with a new key")
     refused = 0
     for _ in range(run.adapter.leaves + REFUSALS):
         refused = 0 if run.ask(run.duty()) else refused + 1
@@ -243,7 +249,7 @@ def exhaust(run):
             break
     else:
         run.gaps.append("the signer never said that its key is used up")
-    for end in run.adapter.stop, run.kill:
+    for end in run.kill, run.adapter.stop:
         end()
         try:
             run.restart()
@@ -252,13 +258,17 @@ def exhaust(run):
             break
         for _ in range(3):
             run.ask(run.duty())
-    run.notes.append(f"{len(run.at_leaf)} of {run.adapter.leaves} leaves gave a signature")
+    used = f"{len(run.at_leaf)} of {run.adapter.leaves} leaves gave a signature"
+    if len(run.at_leaf) < run.adapter.leaves // 4:      # a leaf that depends on the duty leaves many unused
+        run.gaps.append(used + ", so the refusals may have another reason than the end of the key")
+    else:
+        run.notes.append(used)
 
 
 def history(run):
     """EIP-8559 files: used leaves of another signer, then an older file, then a file of another chain."""
     def ranges(file):
-        return [(int(r["first"]), int(r["last"])) for item in file["data"] if item["pubkey"] == key
+        return [(int(r["first"]), int(r["last"])) for item in file["data"] if item["pubkey"].lower() == key
                 for r in item["used_leaf_ranges"]]
 
     def export(must_have):
@@ -268,24 +278,35 @@ def history(run):
                 run.failures.append(f"the exported history does not list the used leaf {leaf}")
         return file
 
+    def bring_again(file):
+        """Nothing in it is new, so the signer may take it or refuse it. It must not take anything back."""
+        try:
+            run.adapter.import_history(file)
+        except Refused:
+            run.refused += 1
+
     key = "0x" + run.public_key.hex()
     for _ in range(3):
         run.sign_new("before the export")
     run.adapter.stop()
     older = export(run.at_leaf)
-    # Single used leaves with free ones between them, as the proof of possession of a key tool leaves them behind. The
-    # first four stay free: where the leaf depends on the duty, a used leaf must not hide that a used duty is signed.
-    top = max(run.at_leaf)
-    ahead = [top + 5, top + 7, top + 8, top + 9, top + 12]
-    duties = [run.duty() for _ in KINDS]
+    # A single used leaf, as the proof of possession of a key tool leaves it behind, and a range, both above every leaf
+    # that the signer calls used. With four duties, not all of them can lie on a used leaf where the leaf depends on it.
+    top = max([*run.at_leaf, *(last for _, last in ranges(older))])
+    if top + 9 >= 2 ** 32:
+        raise RuntimeError("the exported history leaves no room above it")
+    ahead = [top + 5, top + 7, top + 8, top + 9]
+    duties = [run.duty() for _ in range(4)]
     newer = copy.deepcopy(older)
     newer["data"].append({
-        "pubkey": key, "used_leaf_ranges": [{"first": str(leaf), "last": str(leaf)} for leaf in ahead],
+        "pubkey": key, "used_leaf_ranges": [{"first": str(first), "last": str(last)}
+                                            for first, last in ((top + 5, top + 5), (top + 7, top + 9))],
         "signed_blocks": [{"slot": str(d.number)} for d in duties if d.kind == "block"],
         "signed_attestations": [{"source_epoch": str(d.number - 1), "target_epoch": str(d.number)}
                                 for d in duties if d.kind == "attestation"]})
     run.adapter.import_history(newer)
-    run.adapter.import_history(older)       # takes nothing back
+    bring_again(older)
+    bring_again(export(ahead))      # after an export a signer needs an import before it signs again
     foreign = copy.deepcopy(newer)
     foreign["metadata"]["genesis_validators_root"] = "0x" + os.urandom(32).hex()
     try:
@@ -302,7 +323,7 @@ def history(run):
         run.gaps.append("the signer signs nothing new after the import")
     run.failures += [f"signed at leaf {leaf}, which is used in the imported history" for leaf in ahead
                      if leaf in run.at_leaf]
-    run.adapter.stop()
+    run.kill()
     export([*run.at_leaf, *ahead])
 
 

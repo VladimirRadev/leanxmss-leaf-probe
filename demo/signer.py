@@ -9,7 +9,6 @@ its writes covers a killed process, not a power cut and not two processes on the
 
 import argparse
 import contextlib
-import copy
 import hashlib
 import json
 import os
@@ -31,8 +30,8 @@ FAULTS = {
     "fresh-randomness": 5,      # a repeated message is signed again with a new randomizer
     "damaged-output": 5,        # a wrong signature is released without a check
     "no-duty-check": 6,         # a second message for a duty is signed
-    "wrap-around": 8,           # after the last leaf the signer goes on at the first one
-    "import-replaces": 9,       # an older history takes back what a newer one brought
+    "wrap-around": 8,           # after the last leaf the signer uses leaves from the beginning again
+    "import-replaces": 9,       # the used leaves of an older history replace those of a newer one
     "import-leaves-only": 9,    # the blocks and attestations of a history are not read
     "import-any-chain": 9,      # the chain of a history is not compared
 }
@@ -125,7 +124,8 @@ class Signer:
         return any(first <= leaf <= last for first, last in self.mark["used"])
 
     def export(self):
-        """EIP-8559. All leaves up to the highest one count as used, and only the newest duties are named."""
+        """EIP-8559. All leaves up to the highest one count as used, and only the newest duties are named. The source
+        epoch is made up, because a duty of this demo has none."""
         used = [[0, self.mark["leaf"]], *self.mark["used"]]
         attestation, block = (self.mark[kind] for kind in KINDS)
         return {"metadata": {"interchange_format_version": "6", "genesis_validators_root": CHAIN}, "data": [{
@@ -140,13 +140,13 @@ class Signer:
             raise PermissionError("not a history of leanXMSS keys")
         if file["metadata"]["genesis_validators_root"] != CHAIN and self.fault != "import-any-chain":
             raise PermissionError("the history of another chain")
-        mark = copy.deepcopy(self.mark)
-        if self.fault == "import-replaces":
-            mark["used"] = []
+        mark = self.mark | {"used": [] if self.fault == "import-replaces" else [*self.mark["used"]]}
         for item in file["data"]:
-            if item["pubkey"] != "0x" + self.public_key.hex():
+            if item["pubkey"].lower() != "0x" + self.public_key.hex():
                 continue
             mark["used"] += [[int(r["first"]), int(r["last"])] for r in item["used_leaf_ranges"]]
+            if any(first > last for first, last in mark["used"]):
+                raise PermissionError("a range that ends before it begins")
             if self.fault != "import-leaves-only":
                 mark["block"] = max([mark["block"], *(int(b["slot"]) for b in item["signed_blocks"])])
                 mark["attestation"] = max([mark["attestation"],
@@ -165,7 +165,7 @@ class Signer:
             elif number <= self.mark[kind]:
                 raise PermissionError("not newer than the last duty of this kind")
             leaf = self.mark["leaf"] + 1
-            while self.layout == "counter" and self.is_used(leaf):
+            while self.layout == "counter" and leaf < self.leaves and self.is_used(leaf):
                 leaf += 1
             if self.layout == "by-duty":
                 leaf = 1 + 2 * number + KINDS.index(kind)
